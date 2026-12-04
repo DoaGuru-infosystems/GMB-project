@@ -444,15 +444,16 @@ ${antiAiRules}`
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: 'openai/gpt-4o',
+        model: 'openrouter/free',
         messages: [
           {
             role: 'user',
             content: prompt,
           },
         ],
-        max_tokens: 350,
+        max_tokens: 800,
         temperature: 0.7,
+        reasoning: { effort: 'none' },
       }),
       signal: controller.signal,
     });
