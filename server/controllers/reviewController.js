@@ -231,6 +231,47 @@ const translateKeywordsToHindi = (keywords) => {
   return text;
 };
 
+const FREE_OPENROUTER_MODELS = [
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'nvidia/nemotron-3.5-super-vl:free',
+  'nvidia/nemotron-3.5-lightning:free',
+];
+
+/**
+ * Calls OpenRouter chat completions for a single free model and returns trimmed text.
+ */
+const requestOpenRouterCompletion = async ({ apiKey, siteUrl, siteName, model, prompt, signal }) => {
+  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'HTTP-Referer': siteUrl,
+      'X-Title': siteName,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: 800,
+      temperature: 0.7,
+      reasoning: { effort: 'none' },
+    }),
+    signal,
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error?.message || `OpenRouter HTTP ${response.status}`);
+  }
+
+  const rawText = data.choices?.[0]?.message?.content?.trim();
+  if (!rawText) {
+    throw new Error(`Empty response from model ${model}`);
+  }
+
+  return rawText;
+};
+
 exports.generateReview = async (req, res) => {
   const { clientId, keywords, businessName, language = "english", feedbackDetails } = req.body;
   console.log(
@@ -275,9 +316,17 @@ exports.generateReview = async (req, res) => {
   }
 
   // Fallback target keywords if none configured in DB
-  const targetKeywordsStr = selectedTargetKeywords.length > 0
-    ? selectedTargetKeywords.join(", ")
-    : (Array.isArray(keywords) ? keywords.join(", ") : (keywords || ""));
+  const fallbackKeywordList = Array.isArray(keywords)
+    ? keywords.map(k => String(k).trim()).filter(Boolean)
+    : (keywords ? [String(keywords).trim()] : []);
+  const effectiveTargetKeywords = selectedTargetKeywords.length > 0
+    ? selectedTargetKeywords
+    : fallbackKeywordList.slice(0, 2);
+
+  const targetKeywordsStr = effectiveTargetKeywords.join(", ");
+  const targetKeywordsInstruction = effectiveTargetKeywords.length > 1
+    ? `Include BOTH of these target SEO keywords naturally in SEPARATE sentences (do NOT join them side-by-side with a comma): 1) ${effectiveTargetKeywords[0]}  2) ${effectiveTargetKeywords[1]}`
+    : `Include this target SEO keyword naturally: ${effectiveTargetKeywords[0] || "services"}`;
 
   // 3. Format structured questions and answers from customer feedback
   let formattedFeedback = "";
@@ -322,7 +371,8 @@ exports.generateReview = async (req, res) => {
   const antiAiRules = `
 STRICT OUTPUT RULES. These are non-negotiable:
 - The business name in this review MUST be exactly: ${bizName || 'the business'}. Do NOT replace it with XYZ, ABC, [Business Name], *Business Name*, or any other placeholder.
-- MANDATORY TARGET SEO KEYWORD: You MUST visibly and explicitly include the target SEO keyword "${targetKeywordsStr}" in the review text. Do NOT omit, drop, or replace this target keyword. The review is incomplete without it.
+- MANDATORY TARGET SEO KEYWORD(S): ${targetKeywordsInstruction}. Do NOT omit, drop, or replace them, and do NOT paste two keywords together with a comma.
+- Avoid repeating the city name multiple times unnecessarily when it already appears in the business name or target keyword.
 - Do NOT use any emojis, icons, stars, or special symbols (like 🌟, 👍, 😊, ★, etc.). Use only plain text.
 - Do not use double quotes anywhere. Not even once.
 - Do not use em dash or en dash. No special dash characters.
@@ -337,48 +387,48 @@ STRICT OUTPUT RULES. These are non-negotiable:
   const promptMap = {
     english: `You are writing a natural, simple, and highly realistic Google review on behalf of a genuine customer.
 The business being reviewed is called: ${bizName || "the business"}
-Target SEO keyword(s) to include (MANDATORY): ${targetKeywordsStr || "services"}
+Target SEO keyword(s) requirement (MANDATORY): ${targetKeywordsInstruction}
 The customer answered the following feedback questions about their experience:
 ${formattedFeedback || "- Positive experience with the team"}
 
 Instructions:
-- Write a natural, simple, and highly realistic review. Start directly with the business name or a natural statement about your experience.
-- MANDATORY: Visibly and explicitly incorporate the target SEO keyword "${targetKeywordsStr}" in the text.
-- Naturally reflect the customer's specific answers and sentiments from the feedback questions provided above.
+- Write a natural, crisp 2 to 4 sentence review (avoid long run-on sentences). Start directly with the business name or a natural statement about your visit.
+- MANDATORY: ${targetKeywordsInstruction}. Blend each keyword naturally into a separate sentence rather than stacking keywords together.
+- Naturally weave in the key points from the customer's feedback answers above without sounding like a robotic checklist.
 - Avoid template-like starters such as "Honestly", "Really happy with", "Just had to say", "Big shoutout to". 
-- Avoid cliché phrases and literal idioms like "without a second thought" or "without thinking twice". Do NOT always write recommendation sentences like "highly recommend them" or "highly recommended" at the end of every review. Real customer reviews vary.
-- Vary the ending style dynamically: sometimes end naturally with a sentence describing the staff, service quality, or execution without concluding templates; sometimes express satisfaction or returning.
-- Write casually like a real person on their phone. 2 to 4 sentences. Avoid corporate buzzwords like top-notch, seamless, stellar, commendable.
+- Avoid cliché phrases and literal idioms like "without a second thought" or "without thinking twice". Do NOT always write recommendation sentences like "highly recommend them" or "highly recommended" at the end of every review.
+- Vary the ending style dynamically: sometimes end naturally with a sentence describing the staff, service quality, or care; sometimes express satisfaction.
+- Write casually like a real person on their phone. Avoid corporate buzzwords like top-notch, seamless, stellar, commendable.
 ${antiAiRules}`,
 
     hinglish: `CRITICAL INSTRUCTION: You MUST write the entire review in HINGLISH (Hindi spoken language written using Roman / English alphabet, exactly like urban Indians chat on WhatsApp or write reviews on Google).
 DO NOT write in pure English. Pure English output is completely forbidden and invalid.
 
 The business being reviewed is: ${bizName || "the business"}
-Target SEO keyword(s) to include (MANDATORY): ${targetKeywordsStr || "services"}
+Target SEO keyword(s) requirement (MANDATORY): ${targetKeywordsInstruction}
 Customer Feedback details from their visit / purchase:
 ${formattedFeedback || "- Positive experience with the team"}
 
 Hinglish Writing Rules:
 - The grammatical sentence structure of EVERY sentence MUST be conversational Hindi, written in English letters.
-- MANDATORY KEYWORD INCLUSION: The review MUST visibly contain the target SEO keyword "${targetKeywordsStr}". Do not miss it. Example: "${bizName} ke sath experience kaafi accha raha... ${targetKeywordsStr} ke liye yeh reliable jagah hai."
-- Naturally weave in whatever answers the customer chose in the feedback form alongside the target keyword.
-- Seamlessly fit the exact business name "${bizName || 'the business'}" and target keyword "${targetKeywordsStr}".
+- MANDATORY KEYWORD INCLUSION: ${targetKeywordsInstruction}. Weave each keyword naturally into separate conversational Hindi sentences (use natural casing inside sentences, never paste two keywords together with a comma). Example: "${bizName} ke sath experience kaafi accha raha... ${effectiveTargetKeywords[0] || 'services'} ke liye yeh reliable jagah hai."
+- Naturally weave the customer's feedback answers into the Hindi sentences alongside the target keyword(s) without awkwardly repeating the city name.
+- Seamlessly fit the exact business name "${bizName || 'the business'}".
 - 2 to 4 natural sentences. Do not use crude street slang ("Yaar", "Bhai", "bina soche samjhe"). Keep it authentic, mature, and realistic.
 - Avoid repeating the same ending cliché ("highly recommend", "must visit") in every generation. Keep the ending natural and varied.
 ${antiAiRules}`,
 
     hindi: `आप एक वास्तविक ग्राहक की ओर से Google Maps के लिए एक स्वाभाविक और सहज हिंदी (Devanagari) समीक्षा लिख रहे हैं।
 व्यवसाय का नाम: ${bizName || "यह संस्थान"}
-अनिवार्य टारगेट SEO कीवर्ड (Target Keywords): ${targetKeywordsStr || "उत्कृष्ट सेवाएं"}
+अनिवार्य टारगेट SEO कीवर्ड निर्देश: ${targetKeywordsInstruction}
 ग्राहक के अनुभव और फॉर्म में चुने गए उत्तर:
 ${formattedFeedback || "- बहुत अच्छा अनुभव रहा"}
 
 हिंदी भाषा और शैली के आवश्यक नियम:
-- MANDATORY KEYWORD INCLUSION: दिए गए मुख्य टारगेट कीवर्ड "${targetKeywordsStr}" को समीक्षा में अवश्य (COMPULSORY) शामिल करें। टारगेट कीवर्ड समीक्षा में साफ-साफ दिखना चाहिए (जैसे: '...के लिए यह एक विश्वसनीय ${targetKeywordsStr} साबित हुआ' या '...के लिए यह ${targetKeywordsStr} बेहतरीन विकल्प है')। ध्यान रखें कि कीवर्ड के अंदर पहले से शहर का नाम हो तो वाक्य में वही शहर दोबारा लगातार रिपीट न करें। इसे छोड़ना सख्त मना है।
+- MANDATORY KEYWORD INCLUSION: ${targetKeywordsInstruction}. यदि 2 कीवर्ड दिए गए हैं तो दोनों को अलग-अलग वाक्यों में स्वाभाविक रूप से पिरोएं, कभी भी दोनों को कॉमा लगाकर एक साथ न चिपकाएं। यदि कीवर्ड में पहले से शहर का नाम (जैसे in Jabalpur) शामिल है, तो उसी वाक्य में दोबारा शहर का नाम (जैसे जबलपुर में) न दोहराएं।
+- ग्राहक ने फॉर्म में जो भी उत्तर चुने हैं (यदि वे अंग्रेजी में हैं), उन्हें सीधे अंग्रेजी में न चिपकाएं बल्कि सहज बोलचाल की हिंदी शब्दों में ढालकर लिखें, ताकि पूरा रिव्यू स्वाभाविक हिंदी लगे।
 - समीक्षा आम बोलचाल की सहज हिंदी (देवनागरी लिपि) में होनी चाहिए, जैसे वास्तविक लोग Google पर स्वाभाविक रिव्यू लिखते हैं।
-- बिल्कुल भी किताबी, कठिन या गूगल ट्रांसलेट जैसी अनुवादित अजीब भाषा न लिखें (जैसे शाब्दिक मशीनी अनुवाद न करें; बोलचाल के सामान्य शब्दों जैसे टीम, स्टाफ, सर्विस, काम, सुविधा आदि का सहज प्रयोग करें)।
-- ग्राहक ने फॉर्म में जो भी विकल्प चुने हैं, उन्हें टारगेट कीवर्ड के साथ समीक्षा के वाक्यों में स्वाभाविक रूप से पिरोएं।
+- बिल्कुल भी किताबी, कठिन या गूगल ट्रांसलेट जैसी अजीब भाषा न लिखें।
 - व्यवसाय का नाम "${bizName || 'यह संस्थान'}" जैसा है वैसा ही लिखें।
 - वाक्य रचना 2 से 4 वाक्यों की होनी चाहिए। बनावटी तारीफ या हर बार एक जैसा घिसा-पिटा अंत करने से बचें।
 ${antiAiRules}`
@@ -386,48 +436,7 @@ ${antiAiRules}`
 
   const prompt = promptMap[language] || promptMap.english;
 
-  /*
-  // PREVIOUS AI INTEGRATION (OpenAI / HuggingFace - Commented out as requested)
-  const isHfKey = apiKey && apiKey.startsWith('hf_');
-  const isOpenRouterKey = apiKey && apiKey.startsWith('sk-or-');
-
-  let apiUrl = 'https://api.openai.com/v1/chat/completions';
-  let apiModel = 'gpt-3.5-turbo';
-
-  if (isHfKey) {
-    apiUrl = 'https://router.huggingface.co/v1/chat/completions';
-    apiModel = 'meta-llama/Llama-3.1-8B-Instruct';
-  } else if (isOpenRouterKey) {
-    apiUrl = 'https://openrouter.ai/api/v1/chat/completions';
-    apiModel = 'openai/gpt-3.5-turbo';
-  }
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 25000); // 25s timeout
-
-  try {
-    const response = await fetch(apiUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: apiModel,
-        messages: [{ role: "user", content: prompt }],
-        max_tokens: 350,
-        temperature: 0.85
-      }),
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeoutId);
-    const data = await response.json();
-    ...
-  } catch (error) { ... }
-  */
-
-  // --- OPENROUTER AI INTEGRATION ---
+  // --- OPENROUTER AI INTEGRATION (with free model fallback) ---
   const siteUrl = process.env.SITE_URL || 'https://gmbreviews.siarasystems.com';
   const siteName = process.env.SITE_NAME || 'GMB Review System';
 
@@ -435,40 +444,34 @@ ${antiAiRules}`
   const timeoutId = setTimeout(() => controller.abort(), 25000); // 25s safety timeout
 
   try {
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'HTTP-Referer': siteUrl,
-        'X-Title': siteName,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'openrouter/free',
-        messages: [
-          {
-            role: 'user',
-            content: prompt,
-          },
-        ],
-        max_tokens: 800,
-        temperature: 0.7,
-        reasoning: { effort: 'none' },
-      }),
-      signal: controller.signal,
-    });
+    let rawText = null;
+    let lastError = null;
 
-    clearTimeout(timeoutId);
-    const data = await response.json();
-
-    if (!response.ok) {
-      console.error("OpenRouter API Error:", data);
-      throw new Error(data.error?.message || "OpenRouter API Error");
+    for (const model of FREE_OPENROUTER_MODELS) {
+      try {
+        rawText = await requestOpenRouterCompletion({
+          apiKey,
+          siteUrl,
+          siteName,
+          model,
+          prompt,
+          signal: controller.signal,
+        });
+        console.log(`[generateReview] Success with OpenRouter model: ${model}`);
+        break;
+      } catch (modelErr) {
+        lastError = modelErr;
+        if (modelErr.name === "AbortError" || modelErr.message?.includes("abort")) {
+          throw modelErr;
+        }
+        console.warn(`[generateReview] Model ${model} failed (${modelErr.message}), trying next free model...`);
+      }
     }
 
-    const rawText = data.choices?.[0]?.message?.content?.trim();
+    clearTimeout(timeoutId);
+
     if (!rawText) {
-      throw new Error("No review text generated by OpenRouter");
+      throw lastError || new Error("All OpenRouter free models failed");
     }
 
     let generatedText = rawText
@@ -518,5 +521,7 @@ ${antiAiRules}`
       generatedReview: fallbackMap[language] || fallbackMap.english,
       usedKeywords: selectedTargetKeywords
     });
+  } finally {
+    clearTimeout(timeoutId);
   }
 };
